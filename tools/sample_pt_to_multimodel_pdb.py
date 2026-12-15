@@ -66,6 +66,7 @@ def main():
     src_frame = int(obj["src_frame"])
     pred_coords = obj["pred_coords"]
     pred_protein_bb = obj["pred_protein_bb"]
+    anchor_mask = obj.get("anchor_mask", torch.zeros(pred_coords.shape[0], dtype=torch.bool))
     if pred_coords.ndim != 3 or pred_protein_bb.ndim != 4:
         raise ValueError("Expected pred_coords=(T,N,3) and pred_protein_bb=(T,R,3,3)")
     if int(pred_coords.shape[0]) != int(pred_protein_bb.shape[0]):
@@ -96,6 +97,7 @@ def main():
                 model=None,
                 batch=batch,
                 ligand_sample_steps=0,
+                preserve_anchor=bool(anchor_mask[frame_idx]),
             )
             _write_model_records(
                 handle,
