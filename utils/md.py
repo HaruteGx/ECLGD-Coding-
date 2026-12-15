@@ -2,6 +2,28 @@ import math
 
 import torch
 
+from config import (
+    MD_BOND_FORCE_CONSTANT,
+    MD_COULOMB_CONSTANT,
+    MD_DIELECTRIC,
+    MD_FORCE_CUTOFF_A,
+    MD_FORCE_SWITCH_A,
+    MD_FORCE_TO_ACCEL_A_PS2,
+    MD_LJ_EPSILON_KCAL,
+    MD_NONBONDED_SOFTCORE_RATIO,
+)
+
+
+def reduced_force_field_kwargs():
+    """Parameters shared by training and evaluation of the reduced potential."""
+    return dict(
+        cutoff_A=float(MD_FORCE_CUTOFF_A), switch_A=float(MD_FORCE_SWITCH_A),
+        softcore_ratio=float(MD_NONBONDED_SOFTCORE_RATIO),
+        bond_k=float(MD_BOND_FORCE_CONSTANT), lj_epsilon=float(MD_LJ_EPSILON_KCAL),
+        coulomb_constant=float(MD_COULOMB_CONSTANT), dielectric=float(MD_DIELECTRIC),
+        force_to_accel_A_ps2=float(MD_FORCE_TO_ACCEL_A_PS2),
+    )
+
 
 def box_to_matrix(box, coord_scale=1.0):
     """Convert [lx,ly,lz], [lx,ly,lz,alpha,beta,gamma], or 3x3 boxes."""
@@ -45,8 +67,9 @@ def minimum_image_displacement(delta, box):
     """Apply the triclinic minimum-image convention to displacement vectors."""
     if not valid_box(box):
         return delta
-    work = delta.float()
-    matrix = box.to(device=delta.device, dtype=torch.float32)
+    work_dtype = torch.float64 if delta.dtype == torch.float64 else torch.float32
+    work = delta.to(dtype=work_dtype)
+    matrix = box.to(device=delta.device, dtype=work_dtype)
     frac = torch.matmul(work, torch.linalg.inv(matrix))
     frac = frac - torch.round(frac)
     return torch.matmul(frac, matrix).to(dtype=delta.dtype)
@@ -56,15 +79,16 @@ def minimum_image_displacement_batched(delta, boxes):
     """Minimum-image displacement where the leading axis indexes boxes."""
     if boxes is None:
         return delta
-    matrices = boxes.to(device=delta.device, dtype=torch.float32)
+    work_dtype = torch.float64 if delta.dtype == torch.float64 else torch.float32
+    matrices = boxes.to(device=delta.device, dtype=work_dtype)
     if matrices.ndim != 3 or matrices.shape[-2:] != (3, 3):
         return delta
     det = torch.linalg.det(matrices)
     valid = torch.isfinite(matrices).all(dim=(-2, -1)) & torch.isfinite(det) & (det.abs() > 1.0e-8)
-    eye = torch.eye(3, device=delta.device, dtype=torch.float32).expand_as(matrices)
+    eye = torch.eye(3, device=delta.device, dtype=work_dtype).expand_as(matrices)
     safe = torch.where(valid[:, None, None], matrices, eye)
     inverse = torch.linalg.inv(safe)
-    work = delta.float()
+    work = delta.to(dtype=work_dtype)
     frac = torch.einsum("t...i,tij->t...j", work, inverse)
     frac = frac - torch.round(frac)
     wrapped = torch.einsum("t...i,tij->t...j", frac, safe)
