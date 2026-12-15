@@ -2,10 +2,61 @@ import torch
 
 from config import MD_USE_PBC
 from utils.md import minimum_image_displacement_batched
+from .anchored_bridge import bridge_conditions, gather_frames
+from .energy_keyframes import target_plan
 
 
 class TemporalInferenceMixin:
-    def _future_time_context(self, batch, steps):
+    @torch.no_grad()
+    def predict_energy_keyframes(self, batch, times):
+        enc, h, _, _, _, _ = self._observed_rollout(batch)
+        context, energy, logits, presence = self.keyframe_planner(h, times, batch["source_time"])
+        positions, mask = self.keyframe_planner.select(logits, presence, times, batch["source_time"])
+        plan = self._decode_energy_keys(batch, enc, context, energy, positions, mask)
+        source_box = batch.get("source_box")
+        boxes = None if source_box is None else source_box[:, None].expand(-1, positions.shape[1], -1, -1)
+        key_scores = self.interface_energy_scorer(plan["key_coords"], batch, boxes)
+        return {**plan, "forecast_energy_delta": energy, "key_structure_energy_delta": key_scores}
+
+    def _predict_energy_future(self, batch, steps, sample_steps, oracle_keyframes):
+        times, dt, boxes = self._future_time_context(batch, steps, use_future_boxes=False)
+        if oracle_keyframes:
+            if times.shape[1] != batch["future_coords"].shape[1]:
+                raise ValueError("Oracle keyframes require the full labelled future window")
+            plan = target_plan(batch)
+        else:
+            plan = self.predict_energy_keyframes(batch, times)
+        source = batch["obs_coords"][:, -1]
+        source_bb = batch["obs_protein_bb"][:, -1]
+        source_time = batch["source_time"]
+        coords, bb, anchors, energy = bridge_conditions(plan, source, source_bb, source_time, times)
+        source_box = batch.get("source_box")
+        refined = self.trajectory_refinement.sample_refine(
+            rough_coords=coords, rough_bb=bb, source_coords=source, source_bb=source_bb,
+            node_feat=batch["node_feat"], node_mask=batch["node_mask"], node_is_ligand=batch["node_is_ligand"],
+            protein_mask=batch["obs_protein_bb_mask"][:, -1:].bool().expand(-1, steps, -1),
+            protein_chain_pair_mask=batch.get("protein_chain_pair_mask"),
+            node_residue_index=batch["node_residue_index"], node_backbone_slot=batch.get("node_backbone_slot"),
+            source_velocity=batch.get("source_velocity_scaled"), source_bb_velocity=batch.get("source_protein_velocity_scaled"),
+            source_box=source_box, source_time=source_time, future_times=times, future_dt_scaled=dt,
+            boxes=boxes, sample_steps=sample_steps, anchor_mask=anchors, energy_curve=energy,
+        )
+        chronological = plan["key_positions"].masked_fill(~plan["key_mask"], steps).argsort(dim=1)
+        plan = {name: gather_frames(value, chronological) if name.startswith("key_") else value
+                for name, value in plan.items()}
+        plan["key_roles"] = chronological
+        return {
+            "pred_coords": refined["refined_coords"], "pred_protein_bb": refined["refined_protein_bb"],
+            "rough_coords": coords, "rough_protein_bb": bb, "anchor_mask": anchors,
+            "bridge_energy_delta": energy,
+            "structure_energy_delta": self.interface_energy_scorer(refined["refined_coords"], batch, boxes),
+            "future_times": times, "future_boxes": boxes,
+            "keyframe_times": gather_frames(times, plan["key_positions"]), **plan,
+            "active_pocket_mask": refined["active_pocket_mask"],
+            "predicted_joint_density_field": refined["predicted_joint_density_field"],
+        }
+
+    def _future_time_context(self, batch, steps, use_future_boxes=True):
         source_time = batch.get("source_time", batch["obs_times"][:, -1]).reshape(-1)
         time_scale = batch.get("time_scale", torch.ones_like(source_time)).reshape(-1).clamp_min(1.0e-8)
         existing = batch.get("future_times")
@@ -23,7 +74,7 @@ class TemporalInferenceMixin:
         dt_scaled = (future_times - prev).abs() / time_scale[:, None]
 
         source_box = batch.get("source_box")
-        future_box = batch.get("future_box")
+        future_box = batch.get("future_box") if use_future_boxes else None
         if torch.is_tensor(future_box) and future_box.shape[1] >= int(steps):
             boxes = future_box[:, : int(steps)]
         elif torch.is_tensor(source_box):
@@ -217,11 +268,17 @@ class TemporalInferenceMixin:
         }
 
     @torch.no_grad()
-    def predict_future(self, batch, steps=None, sample_steps=None):
+    def predict_future(self, batch, steps=None, sample_steps=None, oracle_keyframes=False):
         was_training = self.training
         self.eval()
         requested_steps = None if steps is None else max(1, int(steps))
-        if requested_steps is not None and requested_steps > int(self.future_frames) and int(self.future_frames) == 1:
+        if self.energy_keyframes:
+            out = self._predict_energy_future(
+                batch, int(requested_steps or self.future_frames), sample_steps, oracle_keyframes,
+            )
+        elif oracle_keyframes:
+            raise ValueError("Oracle anchors are only supported by the energy-keyframe architecture")
+        elif requested_steps is not None and requested_steps > int(self.future_frames) and int(self.future_frames) == 1:
             out = self._predict_future_autoregressive(
                 batch,
                 steps=requested_steps,

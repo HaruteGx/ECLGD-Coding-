@@ -8,27 +8,25 @@ from config import (
     DIFFUSION_INCREMENT_NOISE_LOSS_WEIGHT,
     DIFFUSION_INCREMENT_X0_LOSS_WEIGHT,
     DISTOGRAM_LOSS_WEIGHT,
+    ENERGY_AGREEMENT_WEIGHT,
+    ENERGY_ANCHOR_MOTION_WEIGHT,
+    ENERGY_CHIRALITY_LOSS_WEIGHT,
+    ENERGY_KEY_COVERAGE_WEIGHT,
+    ENERGY_KEY_GEOMETRY_WEIGHT,
+    ENERGY_STRUCTURE_LOSS_WEIGHT,
     LATENT_LOSS_WEIGHT,
     QM_DENSITY_LOSS_WEIGHT,
     LIGAND_NEAR_RES_CUTOFF,
     LSTM_KEYFRAME_COUNT,
-    MD_BOND_FORCE_CONSTANT,
     MD_CONSERVATIVE_LOSS_WEIGHT,
-    MD_COULOMB_CONSTANT,
-    MD_DIELECTRIC,
     MD_ENERGY_CONSISTENCY_LOSS_WEIGHT,
     MD_ENERGY_NORM_KCAL_PER_MOL_ATOM,
     MD_FORCE_ACCEL_NORM_A_PS2,
-    MD_FORCE_SWITCH_A,
-    MD_NONBONDED_SOFTCORE_RATIO,
     MD_FORCE_CONSISTENCY_LOSS_WEIGHT,
-    MD_FORCE_CUTOFF_A,
     MD_FORCE_MAX_FRAMES,
-    MD_FORCE_TO_ACCEL_A_PS2,
     MD_HIERARCHY_CLOUD_LOSS_WEIGHT,
     MD_INTERFACE_ENERGY_LOSS_WEIGHT,
     MD_INTERFACE_ENERGY_NORM_KCAL_PER_MOL_LIGAND_ATOM,
-    MD_LJ_EPSILON_KCAL,
     MD_RDF_BINS,
     MD_RDF_MAX_A,
     MD_STORED_TIME_TO_PS,
@@ -57,8 +55,13 @@ from utils.md import (
     conservative_acceleration,
     md_validation_metrics,
     minimum_image_displacement_batched,
+    reduced_force_field_kwargs,
 )
 from utils.pocket import dynamic_residue_pocket_mask
+from .anchored_bridge import bridge_conditions, gather_frames
+from .energy_keyframes import ligand_chirality_loss, target_plan
+from .keyframe_constraints import (anchor_motion_loss, anchor_velocity_jumps, keyframe_geometry_losses,
+                                   keyframe_timing_losses, structure_energy_agreement)
 from .temporal_utils import _debug_enabled, _debug_every_frames, _debug_log, _debug_now, _masked_smooth_l1
 
 
@@ -319,17 +322,6 @@ def _interface_potential_losses(
     return vdw, hbond, hydrophobic
 
 
-def _force_field_kwargs():
-    """One parameter contract for both training and validation energies."""
-    return dict(
-        cutoff_A=float(MD_FORCE_CUTOFF_A), switch_A=float(MD_FORCE_SWITCH_A),
-        softcore_ratio=float(MD_NONBONDED_SOFTCORE_RATIO),
-        bond_k=float(MD_BOND_FORCE_CONSTANT), lj_epsilon=float(MD_LJ_EPSILON_KCAL),
-        coulomb_constant=float(MD_COULOMB_CONSTANT), dielectric=float(MD_DIELECTRIC),
-        force_to_accel_A_ps2=float(MD_FORCE_TO_ACCEL_A_PS2),
-    )
-
-
 def _conservative_dynamics_losses(
     source_coords,
     source_velocity,
@@ -380,7 +372,7 @@ def _conservative_dynamics_losses(
         bond_edge_index=bond_edge_index,
         reference_boxes=reference_box,
         coord_scale=float(COORD_SCALE),
-        **_force_field_kwargs(),
+        **reduced_force_field_kwargs(),
         return_energy=True,
         node_is_ligand=node_is_ligand,
         return_interface_energy=True,
@@ -676,6 +668,127 @@ def _trajectory_physics_loss(
 
 
 class TemporalTrainingMixin:
+    def _forward_energy_keyframes(self, batch):
+        source = batch["obs_coords"][:, -1]
+        source_bb = batch["obs_protein_bb"][:, -1]
+        times, source_time = batch["future_times"], batch["source_time"]
+        ref = target_plan(batch)
+        positions, mask = ref["key_positions"], ref["key_mask"]
+        zero = source.new_zeros(())
+        plan_loss = energy_loss = key_loss = timing_loss = zero
+        boxes = batch["source_box"][:, None].expand(-1, times.shape[1], -1, -1)
+        valid_energy = batch["future_energy_mask"]
+        target_energy = batch["future_energy_delta"]
+        reference_scores = self.interface_energy_scorer(batch["future_coords"], batch, boxes)
+        scorer_loss = _masked_smooth_l1(reference_scores, target_energy, valid_energy)
+        scorer_error = (reference_scores.detach() - target_energy).abs()
+        key_structure_energy = bridge_structure_energy = chirality = zero
+        energy_agreement = bridge_energy_change = coverage = anchor_motion = zero
+        key_bond = key_angle = key_clash = zero
+        if self.energy_stage != "bridge":
+            enc, h, _, _, _, aux = self._observed_rollout(batch)
+            context, energy, logits, presence = self.keyframe_planner(h, times, source_time)
+            plan = self._decode_energy_keys(batch, enc, context, energy, positions, mask)
+            # Emphasize ligand coordinates independently of the number of protein atoms.
+            node_valid = batch["node_mask"].bool()
+            ligand = node_valid & batch["node_is_ligand"].bool()
+            predicted_bb_mask = gather_frames(batch["future_protein_bb_mask"].bool(), positions) & mask[..., None]
+            key_boxes = gather_frames(boxes, positions)
+            coord_error = _pbc_displacement_bt(plan["key_coords"] - ref["key_coords"], key_boxes)
+            bb_error = _pbc_displacement_bt(plan["key_bb"] - ref["key_bb"], key_boxes)
+            key_loss = (
+                _masked_smooth_l1(coord_error * COORD_SCALE, torch.zeros_like(coord_error), mask[..., None] & ligand[:, None])
+                + 0.5 * _masked_smooth_l1(coord_error * COORD_SCALE, torch.zeros_like(coord_error), mask[..., None] & (node_valid & ~ligand)[:, None])
+                + 0.5 * _masked_smooth_l1(bb_error * COORD_SCALE, torch.zeros_like(bb_error), predicted_bb_mask)
+            )
+            timing_loss, coverage = keyframe_timing_losses(
+                logits, positions, mask, times, source_time, batch.get("energy_key_distribution"),
+            )
+            timing_loss = timing_loss + F.binary_cross_entropy_with_logits(presence, mask.to(presence))
+            energy_loss = _masked_smooth_l1(energy, target_energy, valid_energy)
+            energy_loss = energy_loss + _masked_smooth_l1(plan["key_energy_delta"], ref["key_energy_delta"], mask)
+            # Preserve relative energy ordering of valid roles within a trajectory.
+            ref_difference = ref["key_energy_delta"][:, :, None] - ref["key_energy_delta"][:, None]
+            pred_difference = plan["key_energy_delta"][:, :, None] - plan["key_energy_delta"][:, None]
+            rank_mask = mask[:, :, None] & mask[:, None] & (ref_difference > 0.025)
+            rank_loss = (F.relu(0.025 - pred_difference) * rank_mask).sum() / rank_mask.sum().clamp_min(1)
+            plan_loss = key_loss + 0.2 * timing_loss + 0.3 * (energy_loss + rank_loss) + LATENT_LOSS_WEIGHT * aux
+            key_scores = self.interface_energy_scorer(plan["key_coords"], batch, key_boxes, freeze=True)
+            key_structure_energy = _masked_smooth_l1(key_scores, ref["key_energy_delta"], mask)
+            energy_agreement = structure_energy_agreement(
+                key_scores, plan["key_energy_delta"], gather_frames(scorer_error, positions), mask,
+            )
+            key_bond, key_angle, key_clash = keyframe_geometry_losses(plan["key_coords"], batch, key_boxes, mask)
+            chirality = ligand_chirality_loss(plan["key_coords"], batch, key_boxes, frame_mask=mask)
+
+        diffusion_loss = trajectory_loss = physics = zero
+        if self.energy_stage != "planner":
+            rough_coords, rough_bb, anchor_mask, energy_curve = bridge_conditions(ref, source, source_bb, source_time, times)
+            protein_mask = batch["future_protein_bb_mask"].bool()
+            refined = self.trajectory_refinement.train_refine(
+                rough_coords=rough_coords, rough_bb=rough_bb, source_coords=source, source_bb=source_bb,
+                node_feat=batch["node_feat"], node_mask=batch["node_mask"], node_is_ligand=batch["node_is_ligand"],
+                protein_mask=protein_mask, target_coords=batch["future_coords"], target_bb=batch["future_protein_bb"],
+                protein_chain_pair_mask=batch.get("protein_chain_pair_mask"),
+                node_residue_index=batch["node_residue_index"], node_backbone_slot=batch.get("node_backbone_slot"),
+                source_velocity=batch.get("source_velocity_scaled"), source_bb_velocity=batch.get("source_protein_velocity_scaled"),
+                source_box=batch["source_box"], source_time=source_time, future_times=times,
+                future_dt_scaled=batch["future_dt_scaled"], boxes=boxes,
+                qm_points=batch.get("future_qm_points"), qm_density=batch.get("future_qm_density"), qm_mask=batch.get("future_qm_mask"),
+                anchor_mask=anchor_mask, energy_curve=energy_curve,
+            )
+            diffusion_loss = 0.5 * (
+                DIFFUSION_INCREMENT_NOISE_LOSS_WEIGHT * (refined["coord_diffusion"] + refined["protein_diffusion"])
+                + DIFFUSION_INCREMENT_X0_LOSS_WEIGHT * (refined["coord_increment_x0"] + refined["protein_increment_x0"])
+            )
+            trajectory_loss = 0.5 * DIFFUSION_ABSOLUTE_ANCHOR_LOSS_WEIGHT * (refined["coord_x0"] + refined["protein_x0"])
+            refined_coords = refined["refined_coords"]
+            physics = _trajectory_physics_loss(
+                refined_coords, refined["refined_protein_bb"], batch["future_coords"],
+                batch["future_protein_bb"], source, batch["node_mask"], protein_mask, batch["node_is_ligand"],
+                bond_edge_index=batch.get("bond_edge_index"), node_masses=batch.get("node_masses"),
+                node_feat=batch["node_feat"], node_vdw_radius_A=batch.get("node_vdw_radius_A"),
+                hbond_donor_mask=batch.get("hbond_donor_mask"), hbond_acceptor_mask=batch.get("hbond_acceptor_mask"),
+                hydrophobic_mask=batch.get("hydrophobic_mask"), source_time=source_time, future_times=times,
+                source_velocity=batch.get("source_velocity"), boxes=boxes, source_box=batch["source_box"],
+                chain_pair_mask=batch.get("protein_chain_pair_mask"), node_residue_index=batch["node_residue_index"],
+            )[0]
+            physics = physics * refined["diffusion_x0_weight_mean"]
+            trajectory_loss = trajectory_loss + QM_DENSITY_LOSS_WEIGHT * refined["qm_density_loss"]
+            bridge_scores = self.interface_energy_scorer(refined_coords, batch, boxes, freeze=True)
+            bridge_structure_energy = _masked_smooth_l1(bridge_scores, target_energy, valid_energy & ~anchor_mask)
+            actual_change = target_energy.diff(dim=1)
+            change_error = (reference_scores.detach().diff(dim=1) - actual_change).abs().clamp_min(0.05)
+            change_excess = F.relu((bridge_scores.diff(dim=1) - actual_change).abs() - change_error)
+            change_mask = valid_energy[:, 1:] & valid_energy[:, :-1] & ~(anchor_mask[:, 1:] & anchor_mask[:, :-1])
+            bridge_energy_change = _masked_smooth_l1(change_excess, torch.zeros_like(change_excess), change_mask)
+            predicted_jumps = anchor_velocity_jumps(refined_coords, source, times, source_time, boxes, batch["source_box"])
+            reference_jumps = anchor_velocity_jumps(batch["future_coords"], source, times, source_time, boxes, batch["source_box"])
+            anchor_motion = anchor_motion_loss(
+                predicted_jumps, reference_jumps, anchor_mask, batch["node_mask"], batch["node_is_ligand"], batch["time_scale"],
+            ) * refined["diffusion_x0_weight_mean"]
+            chirality = chirality + ligand_chirality_loss(refined_coords, batch, boxes, frame_mask=~anchor_mask)
+        structure_energy = scorer_loss + key_structure_energy + bridge_structure_energy
+        total = _finite_loss(
+            plan_loss + diffusion_loss + trajectory_loss + PHYSICS_LOSS_WEIGHT * physics
+            + ENERGY_STRUCTURE_LOSS_WEIGHT * structure_energy + ENERGY_CHIRALITY_LOSS_WEIGHT * chirality
+            + ENERGY_KEY_GEOMETRY_WEIGHT * (key_bond + 0.5 * key_angle + key_clash)
+            + ENERGY_KEY_COVERAGE_WEIGHT * coverage + ENERGY_ANCHOR_MOTION_WEIGHT * anchor_motion
+            + ENERGY_AGREEMENT_WEIGHT * (energy_agreement + bridge_energy_change)
+        )
+        total = total + _ddp_parameter_anchor(self, total)
+        self.last_loss_dict = {
+            "keyframe": key_loss.detach(), "energy_timing": timing_loss.detach(), "energy_forecast": energy_loss.detach(),
+            "plan": plan_loss.detach(), "diffusion": diffusion_loss.detach(), "trajectory": trajectory_loss.detach(),
+            "physics": physics.detach(), "latent": plan_loss.detach(),
+            "structure_energy_fit": scorer_loss.detach(), "key_structure_energy": key_structure_energy.detach(),
+            "trajectory_structure_energy": bridge_structure_energy.detach(), "chirality": chirality.detach(),
+            "key_bond_length": key_bond.detach(), "key_bond_angle": key_angle.detach(), "key_clash": key_clash.detach(),
+            "key_time_coverage": coverage.detach(), "anchor_motion": anchor_motion.detach(),
+            "key_energy_agreement": energy_agreement.detach(), "bridge_energy_change": bridge_energy_change.detach(),
+        }
+        return total, diffusion_loss, plan_loss
+
     def _observed_rollout(self, batch):
         start_t = _debug_now(batch["obs_coords"].device)
         B = batch["obs_coords"].shape[0]
@@ -770,6 +883,8 @@ class TemporalTrainingMixin:
         return last_enc, h, c, protein_temporal_state, gate_latent_loss, encoder_aux_loss
 
     def forward(self, batch):
+        if self.energy_keyframes:
+            return self._forward_energy_keyframes(batch)
         forward_t = _debug_now(batch["obs_coords"].device)
         target_steps = int(batch["future_coords"].shape[1])
         keyframe_idx = self._future_keyframe_indices(target_steps, batch["future_coords"].device)
@@ -993,7 +1108,7 @@ class TemporalTrainingMixin:
                     rdf_bins=int(MD_RDF_BINS),
                     rdf_max_A=float(MD_RDF_MAX_A),
                     time_to_ps=float(MD_STORED_TIME_TO_PS),
-                    force_kwargs=_force_field_kwargs(),
+                    force_kwargs=reduced_force_field_kwargs(),
                 )
         if _debug_enabled():
             _debug_log(

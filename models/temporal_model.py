@@ -6,7 +6,8 @@ from config import (
     CLOUD_MAX_VOXEL_A, CLOUD_MIN_VOXEL_A, CONDITION_PROTEIN_ONLY_CLOUD, COORD_SCALE, DIFFUSION_STEPS,
     FUTURE_FRAMES, LSTM_KEYFRAME_COUNT, MODEL_DIM, OBSERVED_FRAMES, ROLLOUT_FAST_PROTEIN_CLOUD,
     DYNAMIC_GRAPH_CHUNK_SIZE, DYNAMIC_GRAPH_ENABLED, DYNAMIC_GRAPH_MAX_NEIGHBORS,
-    DYNAMIC_GRAPH_RADIUS_A, MD_USE_PBC, LIGAND_NEAR_RES_CUTOFF,
+    DYNAMIC_GRAPH_RADIUS_A, MD_USE_PBC, LIGAND_NEAR_RES_CUTOFF, ENERGY_KEYFRAMES,
+    ENERGY_KEYFRAME_STAGE, MD_STORED_TIME_TO_PS,
 )
 from utils.ecloud import cloud_frame_from_atoms, protein_ligand_cloud_grid
 from utils.md import dynamic_batched_graph, minimum_image_displacement_batched
@@ -14,6 +15,7 @@ from utils.pocket import dynamic_residue_pocket_mask
 from .temporal_components import GatedMultimodalLSTMCell
 from .temporal_inference import TemporalInferenceMixin
 from .temporal_training import TemporalTrainingMixin
+from .energy_keyframes import EnergyKeyframePlanner, InterfaceEnergyScorer
 from .temporal_utils import _debug_every_frames, _debug_log, _debug_now
 from .trajectory_refinement import (
     TrajectoryRefinementDiffusion,
@@ -31,11 +33,10 @@ class TemporalCloudDiffusionModel(TemporalTrainingMixin, TemporalInferenceMixin,
       X0 -> internal frame diffusion -> y0
       y0 -> LSTM state update
 
-    Future prediction first produces a coarse autoregressive trajectory.  A
-    joint diffusion then denoises adjacent-frame increment corrections over the
-    full horizon and cumulatively integrates them from the last observed frame,
-    with an absolute-coordinate anchor and the backbone -> pocket -> electron
-    membrane -> ligand reconstruction hierarchy.
+    The energy planner predicts a set of conformations, times and interaction
+    energy levels. Increment diffusion fills the time between anchors with the
+    backbone, pocket, electron density and ligand reconstruction hierarchy.
+    The coarse autoregressive predictor supports the original training mode.
     """
 
     def __init__(self, observed_frames=None, future_frames=None, diffusion_steps=None):
@@ -44,12 +45,28 @@ class TemporalCloudDiffusionModel(TemporalTrainingMixin, TemporalInferenceMixin,
         self.future_frames = int(FUTURE_FRAMES if future_frames is None else future_frames)
         self.diffusion_steps = int(DIFFUSION_STEPS if diffusion_steps is None else diffusion_steps)
         self.d_model = int(MODEL_DIM)
+        self.energy_keyframes = bool(ENERGY_KEYFRAMES)
+        self.energy_stage = ENERGY_KEYFRAME_STAGE
+        if self.energy_keyframes:
+            if self.energy_stage not in ("planner", "bridge", "joint"):
+                raise ValueError("ENERGY_KEYFRAME_STAGE must be planner, bridge or joint")
+            if float(MD_STORED_TIME_TO_PS) != 1.0:
+                raise ValueError("Energy sidecar timestamps are already in ps; set MD_STORED_TIME_TO_PS=1")
+        self.keyframe_planner = EnergyKeyframePlanner(self.d_model) if self.energy_keyframes else None
+        self.interface_energy_scorer = InterfaceEnergyScorer(self.d_model) if self.energy_keyframes else None
         self.cell = GatedMultimodalLSTMCell(self.d_model)
         self.trajectory_refinement = TrajectoryRefinementDiffusion(
             self.d_model,
             diffusion_steps=self.diffusion_steps,
+            energy_condition=self.energy_keyframes,
         )
         self.last_loss_dict = {}
+
+    def _decode_energy_keys(self, batch, enc, context, energy, positions, mask):
+        node_rot, _ = self.trajectory_refinement._node_frames(
+            batch["obs_protein_bb"][:, -1:], batch["obs_protein_bb_mask"][:, -1:], batch["node_residue_index"],
+        )
+        return self.keyframe_planner.decode(context, energy, positions, mask, enc, batch, node_rot)
 
     def _future_keyframe_indices(self, total_steps, device):
         total_steps = max(1, int(total_steps))

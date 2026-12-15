@@ -22,6 +22,7 @@ from config import (
     SAMPLE_DIFFUSION_STEPS,
     QM_DENSITY_REQUIRE_LABELS,
 )
+from .anchored_bridge import project_bridge
 from .joint_density import JointElectronDensity
 from utils.md import minimum_image_displacement_batched
 from utils.pocket import dynamic_residue_pocket_mask
@@ -235,13 +236,14 @@ class TrajectoryRefinementDiffusion(nn.Module):
     hierarchy is preserved.
     """
 
-    def __init__(self, d_model, diffusion_steps=None):
+    def __init__(self, d_model, diffusion_steps=None, energy_condition=False):
         super().__init__()
         self.d_model = int(d_model)
         self.num_steps = int(diffusion_steps or DIFFUSION_STEPS)
         self.time_embed = SinusoidalTimeEmbedding(int(DIFFUSION_TIME_DIM))
 
         self.physical_time_embed = SinusoidalTimeEmbedding(int(MD_PHYSICAL_TIME_DIM))
+        self.energy_time_embed = nn.Linear(2, int(MD_PHYSICAL_TIME_DIM), bias=False) if energy_condition else None
         self.protein_increment_context = nn.Sequential(
             nn.LayerNorm(27),
             nn.Linear(27, 18),
@@ -471,18 +473,23 @@ class TrajectoryRefinementDiffusion(nn.Module):
         dtype,
         source_time=None,
         future_times=None,
+        anchor_mask=None,
+        energy_curve=None,
     ):
         if future_dt_scaled is None:
             future_dt_scaled = torch.ones((batch_size, target_steps), device=device, dtype=dtype)
         future_dt_scaled = future_dt_scaled.to(device=device, dtype=dtype).clamp_min(1.0e-8)
         if source_time is not None and future_times is not None:
-            source_time = source_time.to(device=device, dtype=dtype).reshape(batch_size, 1)
-            future_times = future_times.to(device=device, dtype=dtype)[:, :target_steps]
+            source_time = source_time.to(device=device, dtype=torch.float32).reshape(batch_size, 1)
+            future_times = future_times.to(device=device, dtype=torch.float32)[:, :target_steps]
             elapsed = (future_times - source_time).clamp_min(0.0) * float(MD_STORED_TIME_TO_PS)
         else:
             elapsed = torch.cumsum(future_dt_scaled, dim=1)
-        emb = self.physical_time_embed(elapsed.reshape(-1)).to(dtype=dtype)
-        return emb.reshape(batch_size, target_steps, -1), future_dt_scaled
+        emb = self.physical_time_embed(elapsed.reshape(-1)).to(dtype=dtype).reshape(batch_size, target_steps, -1)
+        if self.energy_time_embed is not None and energy_curve is not None:
+            cond = torch.stack((energy_curve, anchor_mask.to(energy_curve)), dim=-1)
+            emb = emb + self.energy_time_embed(cond.to(self.energy_time_embed.weight.dtype)).to(emb)
+        return emb, future_dt_scaled
 
     def _protein_eps(
         self,
@@ -795,6 +802,8 @@ class TrajectoryRefinementDiffusion(nn.Module):
         qm_points=None,
         qm_density=None,
         qm_mask=None,
+        anchor_mask=None,
+        energy_curve=None,
     ):
         start_t = _debug_now(rough_coords.device)
         target_steps = int(target_coords.shape[1] if target_steps is None else target_steps)
@@ -821,6 +830,8 @@ class TrajectoryRefinementDiffusion(nn.Module):
             rough_coords.dtype,
             source_time=source_time,
             future_times=future_times,
+            anchor_mask=anchor_mask,
+            energy_curve=energy_curve,
         )
         if node_residue_index is None:
             raise ValueError("dynamic pockets require residue mapping from schema-4 caches")
@@ -894,6 +905,8 @@ class TrajectoryRefinementDiffusion(nn.Module):
             chain_pair_mask=protein_chain_pair_mask,
         )
         refined_bb = torch.where(protein_valid, refined_bb, rough_bb)
+        if anchor_mask is not None:
+            refined_bb = project_bridge(refined_bb, rough_bb, anchor_mask, source_time, future_times)
         _debug_log(f"trajectory_refine_project_done seconds={_debug_now(rough_coords.device) - project_t:.3f}")
 
         cloud_t = _debug_now(rough_coords.device)
@@ -1075,6 +1088,8 @@ class TrajectoryRefinementDiffusion(nn.Module):
             source_box=source_box,
         )
         refined_coords = torch.where(node_valid, refined_coords, hierarchy_coords)
+        if anchor_mask is not None:
+            refined_coords = project_bridge(refined_coords, rough_coords, anchor_mask, source_time, future_times)
         refined_coords = enforce_backbone_nodes(
             refined_coords,
             refined_bb,
@@ -1258,6 +1273,8 @@ class TrajectoryRefinementDiffusion(nn.Module):
         future_times=None,
         future_dt_scaled=None,
         boxes=None,
+        anchor_mask=None,
+        energy_curve=None,
     ):
         target_steps = int(protein_mask.shape[1] if target_steps is None else target_steps)
         rough_coords, rough_bb = self._expand_rough_condition(
@@ -1279,6 +1296,8 @@ class TrajectoryRefinementDiffusion(nn.Module):
             rough_coords.dtype,
             source_time=source_time,
             future_times=future_times,
+            anchor_mask=anchor_mask,
+            energy_curve=energy_curve,
         )
         if node_residue_index is None:
             raise ValueError("dynamic pockets require residue mapping from schema-4 caches")
@@ -1350,6 +1369,9 @@ class TrajectoryRefinementDiffusion(nn.Module):
                     chain_pair_mask=protein_chain_pair_mask,
                 )
                 bb_x0 = torch.where(protein_valid, bb_x0, rough_bb)
+            if anchor_mask is not None:
+                bb_x0 = project_bridge(bb_x0, rough_bb, anchor_mask, source_time, future_times)
+            if anchor_mask is not None or bool(PROTEIN_BACKBONE_PROJECT_EACH_DIFFUSION_STEP):
                 bb_increment_x0 = _local_increment_residual_velocity(
                     bb_x0,
                     rough_bb,
@@ -1517,12 +1539,20 @@ class TrajectoryRefinementDiffusion(nn.Module):
                 source_box=source_box,
             )
             coord_x0 = torch.where(node_valid, coord_x0, hierarchy_coords)
+            if anchor_mask is not None:
+                coord_x0 = project_bridge(coord_x0, rough_coords, anchor_mask, source_time, future_times)
             coord_x0 = enforce_backbone_nodes(
                 coord_x0,
                 bb_x0,
                 node_residue_index,
                 node_backbone_slot,
             )
+            if anchor_mask is not None:
+                coord_increment_x0 = _local_increment_residual_velocity(
+                    coord_x0, hierarchy_coords, source_coords, frame_dt, node_rot,
+                    boxes=boxes, source_box=source_box,
+                )
+                coord_increment_x0 = torch.where(coord_increment_valid, coord_increment_x0, 0.0)
             coord_increment = self._ddim_step(
                 coord_increment,
                 t,
@@ -1542,6 +1572,8 @@ class TrajectoryRefinementDiffusion(nn.Module):
             chain_pair_mask=protein_chain_pair_mask,
         )
         final_bb = torch.where(protein_valid, final_bb, rough_bb)
+        if anchor_mask is not None:
+            final_bb = project_bridge(final_bb, rough_bb, anchor_mask, source_time, future_times)
         final_pocket_rigid = restore_pocket_from_backbone(
             source_coords,
             source_bb,
@@ -1565,6 +1597,8 @@ class TrajectoryRefinementDiffusion(nn.Module):
             source_box=source_box,
         )
         coord_x0 = torch.where(node_valid, coord_x0, final_hierarchy_coords)
+        if anchor_mask is not None:
+            coord_x0 = project_bridge(coord_x0, rough_coords, anchor_mask, source_time, future_times)
         coord_x0 = enforce_backbone_nodes(
             coord_x0,
             final_bb,
