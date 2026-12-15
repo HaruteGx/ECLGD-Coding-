@@ -11,7 +11,7 @@ from torch.utils.data import Dataset, get_worker_info
 
 from config import (
     BAD_GRAPH_LOG, CACHED_FRAME_COUNT, CACHED_FRAME_START, CLOUD_CHANNELS, CLOUD_GRID_SIZE,
-    COORD_SCALE,
+    COORD_SCALE, ENERGY_FRAME_INTERVAL_PS, ENERGY_KEYFRAMES, ENERGY_SIDECAR_NAME, MD_USE_PBC,
     DATASET_DEBUG_LOADS, DATASET_SAMPLE_TIMEOUT_SECONDS, DATASET_VALIDATE_GRAPH,
     DATASET_META_CACHE, FUTURE_FRAMES, GRAPH_CACHE_SCHEMA_VERSION, GRAPH_ROOT,
     MAX_GRAPH_EDGES, MAX_GRAPH_NODES, MAX_PROTEIN_RESIDUES,
@@ -24,6 +24,7 @@ from config import (
     STRICT_TRAJECTORY_ALIGNMENT,
 )
 from utils.md import box_to_matrix, infer_time_scale, sequence_velocities
+from .energy_keyframes import ENERGY_SCALE_KCAL_MOL, energy_window, load_energy_sidecar, select_energy_keyframes
 
 
 RES3_TO_RES1 = {
@@ -567,6 +568,10 @@ def split_traj_dirs(graph_root=GRAPH_ROOT, test_frac=TEST_SPLIT_FRAC, val_frac=V
     traj_dirs = sorted([p for p in graph_root.iterdir() if p.is_dir()])
     if not traj_dirs:
         raise RuntimeError(f"no cached graphs under {graph_root}")
+    if ENERGY_KEYFRAMES:
+        traj_dirs = [path for path in traj_dirs if (path / ENERGY_SIDECAR_NAME).is_file()]
+        if not traj_dirs:
+            raise RuntimeError(f"no {ENERGY_SIDECAR_NAME} files under {graph_root}; run preprocess.import_misato_energy")
 
     rng = random.Random(int(seed))
     rng.shuffle(traj_dirs)
@@ -682,6 +687,18 @@ def load_trajectory_sample(
     obs_time = torch.stack([_frame_time(f, fid) for f, fid in zip(obs_frames, observed_ids)], dim=0)
     future_time = torch.stack([_frame_time(f, fid) for f, fid in zip(future_frames_list, future_ids)], dim=0)
     source_time = _frame_time(source_frame, source_frame_id)
+    energy_fields = {}
+    if ENERGY_KEYFRAMES:
+        table = load_energy_sidecar(traj_dir)
+        obs_time, _, _ = energy_window(table, observed_ids)
+        times, energy, valid = energy_window(table, [source_frame_id, *future_ids])
+        source_time, future_time = times[0], times[1:]
+        if not bool(valid[0] & valid[1:].any()):
+            raise ValueError(f"{traj_dir}: energy-enabled training requires source and future energy labels")
+        energy_fields = {
+            "future_energy_delta": torch.where(valid[1:], (energy[1:] - energy[0]) / ENERGY_SCALE_KCAL_MOL, 0.0),
+            "future_energy_mask": valid[1:],
+        }
     if bool(STRICT_TRAJECTORY_ALIGNMENT) and obs_time.numel() > 1 and bool((obs_time[1:] <= obs_time[:-1]).any()):
         raise ValueError(f"observed times must be strictly increasing, got {obs_time.tolist()}")
     obs_box_data = [_frame_box(f) for f in obs_frames]
@@ -691,6 +708,15 @@ def load_trajectory_sample(
     obs_box_mask = torch.stack([item[1] for item in obs_box_data], dim=0).bool()
     future_box = torch.stack([item[0] for item in future_box_data], dim=0)
     future_box_mask = torch.stack([item[1] for item in future_box_data], dim=0).bool()
+    if energy_fields:
+        key_positions, key_mask, key_distribution = select_energy_keyframes(
+            energy_fields["future_energy_delta"] * ENERGY_SCALE_KCAL_MOL,
+            energy_fields["future_energy_mask"], future_coords, obs_coords[-1], node_is_ligand,
+            boxes=future_box if MD_USE_PBC else None,
+            times=future_time, source_time=source_time, return_distribution=True,
+        )
+        energy_fields.update(energy_key_positions=key_positions, energy_key_mask=key_mask,
+                             energy_key_distribution=key_distribution)
     time_scale = infer_time_scale(obs_time)
     obs_velocity = sequence_velocities(obs_coords, obs_time, boxes=obs_box)
     obs_protein_velocity = sequence_velocities(obs_protein, obs_time, boxes=obs_box)
@@ -707,6 +733,7 @@ def load_trajectory_sample(
     return {
         "obs_coords": obs_coords,
         "future_coords": future_coords,
+        **energy_fields,
         **load_qm_targets(traj_dir, future_ids, future_frames_list),
         "source_coords": source_frame["coords"].float(),
         "obs_velocity": obs_velocity.float(),
@@ -795,6 +822,18 @@ def load_observed_trajectory_sample(traj_dir, observed_frames=OBSERVED_FRAMES, s
     obs_protein_mask = torch.stack([f["protein_bb_mask"].float() for f in obs_frames], dim=0)
     obs_time = torch.stack([_frame_time(f, fid) for f, fid in zip(obs_frames, frame_ids)], dim=0)
     source_time = _frame_time(source_frame, frame_ids[-1])
+    if ENERGY_KEYFRAMES:
+        if (traj_dir / ENERGY_SIDECAR_NAME).is_file():
+            time_grid = load_energy_sidecar(traj_dir, timestamps_only=True)
+            try:
+                obs_time = torch.tensor([time_grid[fid] for fid in frame_ids], dtype=torch.float32)
+            except KeyError as exc:
+                raise ValueError(f"{traj_dir}: missing observed timestamp for frame {exc.args[0]}") from exc
+        elif ENERGY_FRAME_INTERVAL_PS > 0:
+            obs_time = torch.tensor(frame_ids, dtype=torch.float32) * ENERGY_FRAME_INTERVAL_PS
+        else:
+            raise ValueError(f"{traj_dir}: sampling requires an energy sidecar or verified ENERGY_FRAME_INTERVAL_PS")
+        source_time = obs_time[-1]
     if bool(STRICT_TRAJECTORY_ALIGNMENT) and obs_time.numel() > 1 and bool((obs_time[1:] <= obs_time[:-1]).any()):
         raise ValueError(f"observed times must be strictly increasing, got {obs_time.tolist()}")
     obs_box_data = [_frame_box(f) for f in obs_frames]

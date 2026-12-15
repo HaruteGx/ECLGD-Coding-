@@ -22,6 +22,12 @@ def collate_trajectory_batch(batch):
     fut_len = batch[0]["future_coords"].shape[0]
     max_nodes = max(item["source_coords"].shape[0] for item in batch)
     node_feat_dim = batch[0]["node_feat"].shape[-1]
+    energy_fields = {
+        key: torch.stack([item[key] for item in batch])
+        for key in ("future_energy_delta", "future_energy_mask", "energy_key_positions", "energy_key_mask",
+                    "energy_key_distribution")
+        if key in batch[0]
+    }
 
     obs_coords = torch.zeros((B, obs_len, max_nodes, 3), dtype=torch.float32)
     obs_velocity = torch.zeros((B, obs_len, max_nodes, 3), dtype=torch.float32)
@@ -116,6 +122,7 @@ def collate_trajectory_batch(batch):
 
     return {
         "obs_coords": obs_coords,
+        **energy_fields,
         "obs_velocity": obs_velocity,
         "future_coords": future_coords,
         **_collate_qm_targets(batch, fut_len),
