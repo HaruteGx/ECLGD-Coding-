@@ -26,6 +26,7 @@ from config import (
     DDP_FIND_UNUSED_PARAMETERS, DDP_RANK_LOG_DIR,
     DDP_RANK_LOG_EVERY_STEPS, DDP_TIMEOUT_MINUTES, DEVICE, DIFFUSION_STEPS, DISTOGRAM_LOSS_WEIGHT,
     EARLY_STOPPING_ENABLED, EARLY_STOPPING_METRIC, EARLY_STOPPING_MIN_DELTA, EARLY_STOPPING_PATIENCE,
+    ENERGY_KEYFRAMES, ENERGY_KEYFRAME_STAGE, TRAJ_EVAL_ORACLE_KEYFRAMES,
     FUTURE_FRAMES, GRAPH_ROOT,
     DIFFUSION_ABSOLUTE_ANCHOR_HORIZON_GAMMA, DIFFUSION_ABSOLUTE_ANCHOR_LOSS_WEIGHT,
     DIFFUSION_INCREMENT_NOISE_LOSS_WEIGHT, DIFFUSION_INCREMENT_X0_LOSS_WEIGHT,
@@ -36,6 +37,7 @@ from config import (
     MODEL_ARCHITECTURE, NUM_EPOCHS, NUM_WORKERS, OUT_ROOT,
     DYNAMIC_GRAPH_ENABLED, DYNAMIC_GRAPH_MAX_NEIGHBORS, DYNAMIC_GRAPH_RADIUS_A,
     MD_CONSERVATIVE_LOSS_WEIGHT, MD_ELECTRON_CUTOFF_A, MD_ELECTRON_SHELLS,
+    MD_ENERGY_EVAL_ENABLED,
     MD_ENERGY_CONSISTENCY_LOSS_WEIGHT, MD_ENERGY_NORM_KCAL_PER_MOL_ATOM,
     MD_FORCE_ACCEL_NORM_A_PS2,
     MD_FORCE_CONSISTENCY_LOSS_WEIGHT, MD_INTERFACE_ENERGY_LOSS_WEIGHT,
@@ -76,7 +78,10 @@ from config import (
 from data.collate import collate_trajectory_batch
 from data.dataset import TrajectoryDataset, split_traj_dirs
 from models.temporal_cloud_diffusion import TemporalCloudDiffusionModel
-from utils.md import md_validation_metrics, minimum_image_displacement_batched
+from utils.energy_eval import (
+    PROXY_ENERGY_METRIC_KEYS, energy_key_index, reduced_energy_curves, summarize_energy_curves,
+)
+from utils.md import md_validation_metrics, minimum_image_displacement_batched, reduced_force_field_kwargs
 
 
 _TRAIN_START_TIME = time.perf_counter()
@@ -305,6 +310,10 @@ def _load_training_checkpoint(path, model, opt, scheduler, device):
             "resume checkpoint MD configuration mismatch: " + "; ".join(mismatches)
         )
     _raw_model(model).load_state_dict(checkpoint["state"], strict=True)
+    previous_stage = checkpoint.get("energy_keyframe_stage")
+    if ENERGY_KEYFRAMES and previous_stage and previous_stage != ENERGY_KEYFRAME_STAGE:
+        _log(f"stage=transfer_energy_weights previous={previous_stage} next={ENERGY_KEYFRAME_STAGE}")
+        return 1, {}
     if checkpoint.get("optimizer") is not None:
         try:
             opt.load_state_dict(checkpoint["optimizer"])
@@ -328,12 +337,97 @@ def _masked_rmse_A(pred, target, mask, boxes=None):
             diff = wrapped
         elif boxes.ndim == 3:
             diff = minimum_image_displacement_batched(diff, boxes)
-    diff2 = (diff * float(COORD_SCALE)) ** 2
-    mask = mask.to(device=pred.device, dtype=pred.dtype)
+    diff2 = (diff.float() * float(COORD_SCALE)).square().sum(dim=-1)
+    mask = mask.to(device=pred.device, dtype=diff2.dtype)
     while mask.ndim < diff2.ndim:
         mask = mask.unsqueeze(-1)
     denom = mask.expand_as(diff2).sum().clamp_min(1.0)
     return torch.sqrt((diff2 * mask).sum() / denom)
+
+
+ENERGY_PLANNER_METRICS = (
+    "key_pocket_rmse_A", "key_ligand_rmse_A", "key_backbone_rmse_A", "key_time_mae_ps",
+    "key_interaction_energy_mae_kcal_mol", "key_role_recall", "key_role_precision",
+    "forecast_interaction_energy_mae_kcal_mol",
+    "structure_interaction_energy_mae_kcal_mol",
+    "reference_structure_energy_mae_kcal_mol",
+    "key_energy_agreement_mae_kcal_mol", "key_min_gap_ps", "key_max_uncovered_interval_ps",
+    "key_bond_length_penalty", "key_bond_angle_penalty", "key_clash_penalty",
+    "anchor_ligand_jump_mae_A_per_ps", "oracle_anchor_ligand_jump_mae_A_per_ps",
+    "non_anchor_pocket_traj_rmse_A", "oracle_pocket_traj_rmse_A", "oracle_non_anchor_pocket_traj_rmse_A",
+    "oracle_backbone_traj_rmse_A", "anchor_max_abs_error_A",
+)
+
+
+def _add_counted_metric(sums, name, value):
+    sums[name] = sums.get(name, 0.0) + float(value)
+    count = f"{name}_count"
+    sums[count] = sums.get(count, 0) + 1
+
+
+def _collect_key_metrics(sums, plan, batch):
+    from data.energy_keyframes import ENERGY_SCALE_KCAL_MOL
+    from models.anchored_bridge import gather_frames
+    from models.energy_keyframes import target_plan
+    from models.keyframe_constraints import keyframe_geometry_losses
+
+    truth = target_plan(batch)
+    if "key_roles" in plan:
+        by_role = plan["key_roles"].argsort(dim=1)
+        role_fields = (*truth, "key_structure_energy_delta")
+        plan = {**plan, **{name: gather_frames(plan[name], by_role) for name in role_fields if name in plan}}
+    matched = plan["key_mask"] & truth["key_mask"]
+    true_positions = truth["key_positions"]
+    times = batch["future_times"]
+    time_error = (gather_frames(times, plan["key_positions"]) - gather_frames(times, true_positions)).abs()
+    energy_error = (plan["key_energy_delta"] - truth["key_energy_delta"]).abs() * ENERGY_SCALE_KCAL_MOL
+    boxes = batch.get("future_box")
+    boxes = gather_frames(boxes, true_positions) if boxes is not None else None
+    bb_mask = gather_frames(batch["future_protein_bb_mask"], true_positions)
+    source_box = batch.get("source_box")
+    predicted_boxes = None if source_box is None else source_box[:, None].expand(-1, plan["key_positions"].shape[1], -1, -1)
+    for name, value in zip(("bond_length", "bond_angle", "clash"), keyframe_geometry_losses(
+        plan["key_coords"], batch, predicted_boxes, plan["key_mask"],
+    )):
+        _add_counted_metric(sums, f"key_{name}_penalty", value)
+    for i, roles in enumerate(matched):
+        valid = batch["future_energy_mask"][i]
+        forecast_error = (plan["forecast_energy_delta"][i] - batch["future_energy_delta"][i]).abs()
+        if valid.any():
+            _add_counted_metric(sums, "forecast_interaction_energy_mae_kcal_mol",
+                                forecast_error[valid].mean() * ENERGY_SCALE_KCAL_MOL)
+            if "structure_energy_delta" in plan:
+                structure_error = (plan["structure_energy_delta"][i] - batch["future_energy_delta"][i]).abs()
+                _add_counted_metric(sums, "structure_interaction_energy_mae_kcal_mol",
+                                    structure_error[valid].mean() * ENERGY_SCALE_KCAL_MOL)
+        if truth["key_mask"][i].any():
+            _add_counted_metric(sums, "key_role_recall", roles.sum() / truth["key_mask"][i].sum())
+        selected = plan["key_mask"][i]
+        if selected.any():
+            _add_counted_metric(sums, "key_role_precision", roles.sum() / selected.sum())
+            key_times = times[i, plan["key_positions"][i, selected]].sort().values
+            boundaries = torch.cat((batch["source_time"][i:i + 1], key_times, times[i, -1:]))
+            _add_counted_metric(sums, "key_max_uncovered_interval_ps", boundaries.diff().amax())
+            if key_times.numel() > 1:
+                _add_counted_metric(sums, "key_min_gap_ps", key_times.diff().amin())
+            if "key_structure_energy_delta" in plan:
+                agreement = plan["key_structure_energy_delta"][i, selected] - plan["key_energy_delta"][i, selected]
+                _add_counted_metric(sums, "key_energy_agreement_mae_kcal_mol", agreement.abs().mean() * ENERGY_SCALE_KCAL_MOL)
+        if not roles.any():
+            continue
+        sample = slice(i, i + 1)
+        key_boxes = None if boxes is None else boxes[sample]
+        pocket = batch["node_mask"][i][None, :] & roles[:, None]
+        ligand = pocket & batch["node_is_ligand"][i][None, :].bool()
+        backbone = bb_mask[i].bool() & roles[:, None]
+        for part, mask, name in (("pocket", pocket, "key_coords"), ("ligand", ligand, "key_coords"),
+                                 ("backbone", backbone, "key_bb")):
+            if mask.any():
+                _add_counted_metric(sums, f"key_{part}_rmse_A", _masked_rmse_A(
+                    plan[name][sample], truth[name][sample], mask[None], key_boxes,
+                ))
+        _add_counted_metric(sums, "key_time_mae_ps", time_error[i, roles].mean())
+        _add_counted_metric(sums, "key_interaction_energy_mae_kcal_mol", energy_error[i, roles].mean())
 
 
 def _clone_batch_for_sampling(batch):
@@ -501,11 +595,13 @@ def _build_eval_datasets(split_name, traj_dirs, future_frames=None):
     ]
 
 
-def _mean_metric_sums(metrics, keys, device):
+def _mean_metric_sums(metrics, keys, device, counted_keys=()):
     if metrics is None:
         metrics = {}
     values = [float(metrics.get("samples", 0.0))]
     values.extend(float(metrics.get(key, 0.0)) for key in keys)
+    values.extend(float(metrics.get(key, 0.0)) for key in counted_keys)
+    values.extend(float(metrics.get(f"{key}_count", 0.0)) for key in counted_keys)
     tensor = torch.tensor(values, device=device, dtype=torch.float64)
     if _dist_is_initialized():
         dist.all_reduce(tensor, op=dist.ReduceOp.SUM)
@@ -515,12 +611,17 @@ def _mean_metric_sums(metrics, keys, device):
     out = {"samples": int(round(samples))}
     for idx, key in enumerate(keys, start=1):
         out[key] = float(tensor[idx].item() / samples)
+    start = 1 + len(keys)
+    for idx, key in enumerate(counted_keys, start=start):
+        count = float(tensor[idx + len(counted_keys)].item())
+        if count > 0:
+            out[key] = float(tensor[idx].item() / count)
     return out
 
 
 @torch.no_grad()
 def save_final_train_sample(model, batch, epoch, device, log_fn=None):
-    if batch is None:
+    if batch is None or (model.energy_keyframes and model.energy_stage == "planner"):
         return None
     was_training = model.training
     model.eval()
@@ -596,6 +697,9 @@ def evaluate_temporal_diffusion(model, dl, device, log_fn=None, eval_seed=None):
     post_protein_final = []
     postprocess_cache = {}
     md_metric_sums = {}
+    energy_metric_sums = {}
+    energy_enabled = getattr(model, "energy_keyframes", False)
+    planner_only = energy_enabled and model.energy_stage == "planner"
     postprocess_helpers = None
     if bool(TRAJ_EVAL_POSTPROCESS_PDB):
         from sample import load_postprocess_context_from_traj_dir, postprocess_prediction_arrays
@@ -605,6 +709,23 @@ def evaluate_temporal_diffusion(model, dl, device, log_fn=None, eval_seed=None):
     log_every = max(0, int(TRAJ_EVAL_LOG_EVERY_SAMPLES))
     for idx, batch in enumerate(dl, start=1):
         batch = _move_batch_to_device(batch, device)
+        horizon_frames.append(float(np.mean([int(x) for x in batch.get("horizon", [0])])))
+        target_strides.append(float(np.mean([int(x) for x in batch.get("target_frame_stride", [0])])))
+        if energy_enabled:
+            from data.energy_keyframes import ENERGY_SCALE_KCAL_MOL
+
+            energy_labels = batch["future_energy_delta"]
+            valid_energy = batch["future_energy_mask"]
+            observed_box = batch.get("source_box")
+            score_boxes = None if observed_box is None else observed_box[:, None].expand(-1, energy_labels.shape[1], -1, -1)
+            reference_scores = model.interface_energy_scorer(batch["future_coords"], batch, score_boxes)
+            for error, valid in zip((reference_scores - energy_labels).abs(), valid_energy):
+                if valid.any():
+                    _add_counted_metric(energy_metric_sums, "reference_structure_energy_mae_kcal_mol",
+                                        error[valid].mean() * ENERGY_SCALE_KCAL_MOL)
+        if planner_only:
+            _collect_key_metrics(energy_metric_sums, model.predict_energy_keyframes(batch, batch["future_times"]), batch)
+            continue
         rng_devices = []
         if device.type == "cuda" and torch.cuda.is_available():
             rng_devices = [device.index if device.index is not None else torch.cuda.current_device()]
@@ -619,14 +740,46 @@ def evaluate_temporal_diffusion(model, dl, device, log_fn=None, eval_seed=None):
                 steps=batch["future_coords"].shape[1],
                 sample_steps=int(TRAJ_EVAL_SAMPLE_STEPS),
             )
+            oracle = None
+            if energy_enabled and TRAJ_EVAL_ORACLE_KEYFRAMES:
+                if eval_seed is not None:
+                    torch.manual_seed(sample_seed)
+                oracle = model.predict_future(batch, steps=batch["future_coords"].shape[1],
+                                              sample_steps=int(TRAJ_EVAL_SAMPLE_STEPS), oracle_keyframes=True)
         node_mask = batch["node_mask"]
         protein_mask = batch["future_protein_bb_mask"]
-        horizon_frames.append(float(np.mean([int(x) for x in batch.get("horizon", [0])])))
-        target_strides.append(float(np.mean([int(x) for x in batch.get("target_frame_stride", [0])])))
         hold_coords = batch["obs_coords"][:, -1:].expand_as(batch["future_coords"])
         hold_protein = batch["obs_protein_bb"][:, -1:].expand_as(batch["future_protein_bb"])
         future_boxes = batch.get("future_box")
         final_box = None if future_boxes is None else future_boxes[:, -1]
+        if energy_enabled:
+            from models.keyframe_constraints import anchor_velocity_jumps
+
+            _collect_key_metrics(energy_metric_sums, pred, batch)
+            motion_context = (batch["obs_coords"][:, -1], batch["future_times"], batch["source_time"],
+                              future_boxes, batch.get("source_box"))
+            reference_motion = anchor_velocity_jumps(batch["future_coords"], *motion_context)
+            for result, prefix in ((pred, ""), (oracle, "oracle_")):
+                if result is None:
+                    continue
+                coords = result["pred_coords"]
+                keep = node_mask[:, None, :].bool() & ~result["anchor_mask"][:, :, None]
+                if keep.any():
+                    error = _masked_rmse_A(coords, batch["future_coords"], keep, future_boxes)
+                    _add_counted_metric(energy_metric_sums, f"{prefix}non_anchor_pocket_traj_rmse_A", error)
+                motion_mask = result["anchor_mask"][:, :-1, None] & (node_mask & batch["node_is_ligand"].bool())[:, None]
+                if motion_mask.any():
+                    motion_error = (anchor_velocity_jumps(coords, *motion_context) - reference_motion).abs()
+                    _add_counted_metric(energy_metric_sums, f"{prefix}anchor_ligand_jump_mae_A_per_ps", motion_error[motion_mask].mean())
+                if result is oracle:
+                    _add_counted_metric(energy_metric_sums, "oracle_pocket_traj_rmse_A",
+                                        _masked_rmse_A(coords, batch["future_coords"], node_mask[:, None], future_boxes))
+                    _add_counted_metric(energy_metric_sums, "oracle_backbone_traj_rmse_A", _masked_rmse_A(
+                        result["pred_protein_bb"], batch["future_protein_bb"], protein_mask, future_boxes))
+            anchors = pred["anchor_mask"]
+            discrepancy = torch.maximum((pred["pred_coords"][anchors] - pred["rough_coords"][anchors]).abs().amax(),
+                                        (pred["pred_protein_bb"][anchors] - pred["rough_protein_bb"][anchors]).abs().amax())
+            _add_counted_metric(energy_metric_sums, "anchor_max_abs_error_A", discrepancy * float(COORD_SCALE))
         pocket_traj.append(_masked_rmse_A(pred["pred_coords"], batch["future_coords"], node_mask[:, None, :], future_boxes))
         pocket_final.append(_masked_rmse_A(pred["pred_coords"][:, -1], batch["future_coords"][:, -1], node_mask, final_box))
         protein_traj.append(_masked_rmse_A(pred["pred_protein_bb"], batch["future_protein_bb"], protein_mask, future_boxes))
@@ -659,9 +812,22 @@ def evaluate_temporal_diffusion(model, dl, device, log_fn=None, eval_seed=None):
                 rdf_bins=int(MD_RDF_BINS),
                 rdf_max_A=float(MD_RDF_MAX_A),
                 time_to_ps=float(MD_STORED_TIME_TO_PS),
+                force_kwargs=reduced_force_field_kwargs(),
             )
             for key, value in md_values.items():
                 md_metric_sums[key] = md_metric_sums.get(key, 0.0) + float(value.item())
+        if bool(MD_ENERGY_EVAL_ENABLED):
+            curves = reduced_energy_curves(pred["pred_coords"], batch["future_coords"], batch)
+            for b, frame_ids in enumerate(batch["future_frame_ids"]):
+                key_indices = ((pred["key_positions"][b, pred["key_mask"][b]] + 1).tolist() if energy_enabled
+                               else [energy_key_index(batch["frame_id"][b], frame_ids)])
+                for kind, (predicted, reference) in curves.items():
+                    summaries = [summarize_energy_curves(predicted[b], reference[b], key) for key in key_indices]
+                    for metric in set().union(*(summary.keys() for summary in summaries)):
+                        key = f"{kind}_{metric}"
+                        if key in PROXY_ENERGY_METRIC_KEYS:
+                            values = [summary[metric] for summary in summaries if metric in summary]
+                            _add_counted_metric(energy_metric_sums, key, sum(values) / len(values))
         if postprocess_helpers is not None:
             load_postprocess_context_from_traj_dir, postprocess_prediction_arrays = postprocess_helpers
             traj_dir = batch["traj_dir"][0]
@@ -679,6 +845,7 @@ def evaluate_temporal_diffusion(model, dl, device, log_fn=None, eval_seed=None):
                     model=model,
                     batch=batch,
                     ligand_sample_steps=int(TRAJ_EVAL_SAMPLE_STEPS),
+                    preserve_anchor=energy_enabled and bool(pred["anchor_mask"][0, -1]),
                 )
                 post_coords = torch.from_numpy(post["selected_coords_norm"]).to(
                     device=batch["future_coords"].device,
@@ -705,6 +872,9 @@ def evaluate_temporal_diffusion(model, dl, device, log_fn=None, eval_seed=None):
         model.train()
     random.setstate(py_random_state)
     np.random.set_state(np_random_state)
+    if planner_only:
+        return {"samples": len(horizon_frames), "horizon_frames": sum(horizon_frames),
+                "target_frame_stride": sum(target_strides), **energy_metric_sums}
     if not pocket_final:
         return {"samples": 0}
     metrics = {
@@ -724,6 +894,7 @@ def evaluate_temporal_diffusion(model, dl, device, log_fn=None, eval_seed=None):
         metrics["post_pocket_final_rmse_A"] = torch.stack(post_pocket_final).sum().item()
         metrics["post_protein_final_rmse_A"] = torch.stack(post_protein_final).sum().item()
     metrics.update(md_metric_sums)
+    metrics.update(energy_metric_sums)
     return metrics
 
 
@@ -840,7 +1011,7 @@ def train(resume_ckpt=None):
         f"target_stride={TRAJ_TARGET_FRAME_STRIDE} random_window={int(bool(TRAJ_RANDOM_WINDOW))} "
         f"random_stride={int(bool(TRAJ_RANDOM_STRIDE))} stride_range=[{TRAJ_MIN_FRAME_STRIDE},{TRAJ_MAX_FRAME_STRIDE}] "
         f"static_context_prob={TRAJ_STATIC_CONTEXT_PROB} "
-        f"state_path=lstm_coarse_then_joint_local_increment_diffusion "
+        f"architecture={MODEL_ARCHITECTURE} energy_stage={ENERGY_KEYFRAME_STAGE if ENERGY_KEYFRAMES else 'off'} "
         f"force_final={int(bool(TRAJ_FORCE_FINAL_FRAME))} window_stride={TRAJ_WINDOW_STRIDE} "
         f"increment_diffusion_steps={DIFFUSION_STEPS}"
     )
@@ -893,6 +1064,11 @@ def train(resume_ckpt=None):
         observed_frames=OBSERVED_FRAMES,
         future_frames=effective_future_frames,
     )
+    if ENERGY_KEYFRAMES and ENERGY_KEYFRAME_STAGE == "planner":
+        model.trajectory_refinement.requires_grad_(False)
+    if ENERGY_KEYFRAMES and ENERGY_KEYFRAME_STAGE == "bridge":
+        model.cell.requires_grad_(False)
+        model.keyframe_planner.requires_grad_(False)
     _log(f"stage=init_model_build done seconds={time.perf_counter() - init_model_start:.2f}")
 
     to_device_start = time.perf_counter()
@@ -919,7 +1095,7 @@ def train(resume_ckpt=None):
 
     optim_start = time.perf_counter()
     _log("stage=init_optimizer start")
-    opt = torch.optim.Adam(model.parameters(), lr=float(LR))
+    opt = torch.optim.Adam((parameter for parameter in model.parameters() if parameter.requires_grad), lr=float(LR))
     scheduler = _build_lr_scheduler(opt)
     amp_enabled, amp_dtype, amp_name = _resolve_amp(device)
     scaler = _make_grad_scaler(amp_enabled and amp_dtype == torch.float16)
@@ -1118,7 +1294,9 @@ def train(resume_ckpt=None):
                 ):
                     loss_dict = _loss_dict_to_scalars(getattr(_raw_model(model), "last_loss_dict", {}))
                     detail = ""
-                    if loss_dict:
+                    if ENERGY_KEYFRAMES:
+                        detail = "".join(f" {name}={value:.6f}" for name, value in loss_dict.items())
+                    elif loss_dict:
                         detail = (
                             f" totalRaw={loss_dict.get('total_without_anchor', 0.0):.6f}"
                             f" diff={loss_dict.get('diffusion', 0.0):.6f}"
@@ -1199,6 +1377,7 @@ def train(resume_ckpt=None):
                         "state": _raw_model(model).state_dict(),
                         "train_mode": TRAIN_MODE,
                         "model_architecture": MODEL_ARCHITECTURE,
+                        "energy_keyframe_stage": ENERGY_KEYFRAME_STAGE if ENERGY_KEYFRAMES else None,
                         "dynamic_graph_enabled": bool(DYNAMIC_GRAPH_ENABLED),
                         "dynamic_graph_radius_A": DYNAMIC_GRAPH_RADIUS_A,
                         "dynamic_graph_max_neighbors": DYNAMIC_GRAPH_MAX_NEIGHBORS,
@@ -1400,15 +1579,20 @@ def train(resume_ckpt=None):
                             "md_interface_rdf_l1",
                         ],
                         device,
+                        counted_keys=(tuple(PROXY_ENERGY_METRIC_KEYS) if MD_ENERGY_EVAL_ENABLED else ())
+                        + (ENERGY_PLANNER_METRICS if ENERGY_KEYFRAMES else ()),
                     )
-                    if metrics is not None and split_name.startswith("val"):
+                    if EARLY_STOPPING_ENABLED and metrics is not None and split_name.startswith("val"):
                         if EARLY_STOPPING_METRIC not in metrics:
-                            raise ValueError(
-                                f"EARLY_STOPPING_METRIC={EARLY_STOPPING_METRIC!r} is not available; "
-                                f"available metrics={sorted(metrics)}"
-                            )
-                        early_stopping_values.append(float(metrics[EARLY_STOPPING_METRIC]))
-                    if _is_main_process() and metrics is not None:
+                            _log(f"[{split_name}] early stopping metric unavailable: {EARLY_STOPPING_METRIC}")
+                        else:
+                            early_stopping_values.append(float(metrics[EARLY_STOPPING_METRIC]))
+                    if _is_main_process() and metrics is not None and ENERGY_KEYFRAMES:
+                        energy_detail = " ".join(f"{key}={metrics[key]:.4f}" for key in ENERGY_PLANNER_METRICS
+                                                 if key in metrics)
+                        _log(f"[{split_name} energy keyframes] samples={metrics['samples']} {energy_detail}")
+                    if (_is_main_process() and metrics is not None
+                            and not (ENERGY_KEYFRAMES and ENERGY_KEYFRAME_STAGE == "planner")):
                         post_detail = ""
                         if bool(TRAJ_EVAL_POSTPROCESS_PDB):
                             post_detail = (
@@ -1435,6 +1619,11 @@ def train(resume_ckpt=None):
                             f" md_rdf_l1={metrics['md_interface_rdf_l1']:.4f}"
                             f"{post_detail}"
                         )
+                        if MD_ENERGY_EVAL_ENABLED:
+                            energy_detail = " ".join(
+                                f"{key}={metrics[key]:.4f}" for key in PROXY_ENERGY_METRIC_KEYS if key in metrics
+                            )
+                            _log(f"[{split_name} trajectory energy evaluation] {energy_detail}")
                     if _is_main_process():
                         _log(f"stage={split_name}_eval_done epoch={ep}/{NUM_EPOCHS}")
 
